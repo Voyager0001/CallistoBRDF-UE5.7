@@ -369,27 +369,41 @@ float Calc_Callisto_C2(float VoH, float NoH, float NoL)
 			BRANCH
 			if (bHasAnisotropy)
 			{
-				// Note: If you use Anisotropy heavily, you will need to make an Anisotropic version 
-				// of the Callisto_SpecularGGX function. For now, we fallback to default if anisotropic.
 				Lighting.Specular = AreaLight.FalloffColor * (AreaLight.Falloff * AreaLight.NoL) * SpecularGGX(GBuffer.Roughness, GBuffer.Anisotropy, GBuffer.SpecularColor, Context, AreaLight);
 			}
 			else
 			{
-				if( IsRectLight(AreaLight) )
+				if (IsRectLight(AreaLight))
 				{
-					// Rect lights use LTC approximations, which is too complex to inject Callisto into easily.
 					Lighting.Specular = RectGGXApproxLTC(GBuffer.Roughness, GBuffer.SpecularColor, N, V, AreaLight.Rect, AreaLight.Texture);
 				}
 				else
 				{
 					// ====================================================================
-					// CALLISTO SPECULAR INJECTION
-					// Replaced 'SpecularGGX' with 'Callisto_SpecularGGX'
+					// CALLISTO DUAL LOBE SPECULAR INJECTION
 					// ====================================================================
-					Lighting.Specular = AreaLight.FalloffColor * (AreaLight.Falloff * AreaLight.NoL) * Callisto_SpecularGGX(GBuffer.Roughness, GBuffer.SpecularColor, Context, AreaLight.NoL, AreaLight);
+				
+					// 1. Extract the secondary lobe parameters from the GBuffer CustomData
+					// CustomData.x = Secondary Roughness
+					// CustomData.y = Blend Weight (0.0 = 100% Base Lobe, 1.0 = 100% Secondary Lobe)
+					float SecondaryRoughness = max(GBuffer.CustomData.x, 0.001f); // Clamped to prevent div by 0
+					float LobeMixWeight = saturate(GBuffer.CustomData.y);
+
+					// 2. Evaluate Lobe 1 (Base layer, using standard Roughness)
+					float3 SpecularLobe1 = Callisto_SpecularGGX(GBuffer.Roughness, GBuffer.SpecularColor, Context, AreaLight.NoL, AreaLight);
+
+					// 3. Evaluate Lobe 2 (Top layer, using Secondary Roughness)
+					float3 SpecularLobe2 = Callisto_SpecularGGX(SecondaryRoughness, GBuffer.SpecularColor, Context, AreaLight.NoL, AreaLight);
+
+					// 4. Blend the two lobes together based on the mix weight
+					float3 DualLobeSpecular = lerp(SpecularLobe1, SpecularLobe2, LobeMixWeight);
+
+					Lighting.Specular = AreaLight.FalloffColor * (AreaLight.Falloff * AreaLight.NoL) * DualLobeSpecular;
+					// ====================================================================
 				}
 			}
 
+			// Calculate energy terms based on the primary roughness to maintain stability
 			FBxDFEnergyTerms EnergyTerms = ComputeGGXSpecEnergyTerms(GBuffer.Roughness, Context.NoV, GBuffer.SpecularColor);
 
 			// Add energy presevation
