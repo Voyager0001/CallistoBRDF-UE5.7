@@ -56,6 +56,8 @@
 #define DEFERRED_SHADING_PATH 0
 #endif
 
+	
+
 /*------------------------------------------------------------------------------
 	Mobile Shading Model Functions
 ------------------------------------------------------------------------------*/
@@ -199,93 +201,303 @@ half3 DualSpecularGGX(half AverageRoughness, half Lobe0Roughness, half Lobe1Roug
 	return (D * Vis) * F;
 }
 
-// UE_DEPRECATED 5.7 - Deprecated by Substrate
-FDirectLighting DefaultLitBxDF( FGBufferData GBuffer, half3 N, half3 V, FAreaLight AreaLight, FShadowTerms Shadow )
+
+// ==============================================================================
+// CALLISTO / PROXIMA HELPER FUNCTIONS
+// Place these above DefaultLitBxDF
+// ==============================================================================
+
+// ==============================================================================
+// CALLISTO SPECULAR FRESNEL OVERRIDE
+// ==============================================================================
+
+float Callisto_r(float x)
 {
-	BxDFContext Context;
-	FDirectLighting Lighting;
-	Lighting.Diffuse = 0;
-	Lighting.Specular = 0;
-	Lighting.Transmission = 0;
+    return 2.0 * (1.0 - x);
+}
 
-	BRANCH
-	if (AreaLight.NoL > 0.0f)
+// F0 is GBuffer.SpecularColor in Unreal
+float3 Callisto_F_Schlick(float3 F0, float VoH, float n_s)
+{
+    float r_ns = Callisto_r(n_s);
+    
+    // Mathematically simplified: t(2 - r(n_s)) becomes saturate(2.0 * n_s)
+    float t_term = saturate(2.0 * n_s);
+    
+    float Exponent = 5.0 * r_ns;
+    
+    // F = f0 + t(2 - r(ns)) * (1 - f0) * (1 - cos_theta)^(5 * r(ns))
+    return F0 + t_term * (1.0 - F0) * pow(1.0 - VoH, Exponent);
+}
+
+// Custom GGX wrapper to use our Callisto Fresnel instead of standard UE Schlick
+float3 Callisto_SpecularGGX(float Roughness, float3 SpecularColor, BxDFContext Context, float NoL, FAreaLight AreaLight)
+{
+    float a2 = Pow4(Roughness);
+    float Energy = EnergyNormalization(a2, Context.VoH, AreaLight);
+
+    // Standard Unreal Microfacet Math
+    float D = D_GGX(a2, Context.NoH) * Energy;
+    float Vis = Vis_SmithJointApprox(a2, Context.NoV, NoL);
+    
+    // --- INJECT CALLISTO FRESNEL HERE ---
+    float n_s = 0.5; // Default Specular Fresnel Falloff from slide
+    float3 F = Callisto_F_Schlick(SpecularColor, Context.VoH, n_s);
+    // ------------------------------------
+
+    return (D * Vis) * F;
+}
+
+float Callisto_h(float CosTheta, float n, float CosPhi, float m)
+{
+    float ClampedCosTheta = max(CosTheta, 0.0);
+    float ClampedCosPhi = max(CosPhi, 0.0);
+    return pow(1.0 - ClampedCosTheta, 5.0 * n) * pow(ClampedCosPhi, 5.0 * m);
+}
+
+float3 Calc_Callisto_C1(float VoH, float NoH)
+{
+    // Default params (Hardcoded for global use, or map to GBuffer.CustomData)
+    float3 Rho_f = float3(1.0, 1.0, 1.0); // Reflectance color for the Fresnel term, Default is 1 (White)
+    float n_f = 0.75; // Controls the falloff of the Fresnel term, Default is 0.75
+    float m_f = 0.75; // Controls the falloff of the Fresnel term, Default is 0.75
+    float3 Rho_r = float3(1.0, 1.0, 1.0); // Reflectance color for the Retro term, Default is 1 (White)
+    float n_r = 0.75; // Controls the falloff of the Retro term, Default is 0.75
+    float m_r = 0.75; // Controls the falloff of the Retro term, Default is 0.75
+    
+    float Alpha_f = Callisto_h(VoH, Callisto_r(n_f), NoH, Callisto_r(m_f));
+    float Alpha_r = Callisto_h(NoH, Callisto_r(n_r), VoH, Callisto_r(m_r));
+
+    float3 Fresnel = lerp(float3(1, 1, 1), Rho_f, Alpha_f);
+    float3 Retro = lerp(float3(1, 1, 1), Rho_r, Alpha_r);
+
+    return Fresnel * Retro;
+}
+
+float Calc_Callisto_C2(float VoH, float NoH, float NoL)
+{
+    // Default params: Smooth Terminator is currently set to 0 (Disabled). 
+    // Increase 'o' to enable it globally.
+    float o = 1.0; //Strength of the smooth terminator effect, can be mapped to GBuffer.CustomData if needed. Default is 0
+    float p = 0.5; // Controls the falloff of the smooth terminator effect, can be mapped to GBuffer.CustomData if needed. Default is 0.5
+    
+    float TermD = 1.0 - pow(1.0 - VoH, 3.0);
+    float TermH = 1.0 - pow(1.0 - NoH, 3.0);
+    float Alpha_s = TermD * TermH;
+    
+    float SmoothTerm = smoothstep(0.0, Alpha_s * p, NoL);
+    return lerp(1.0, SmoothTerm, Alpha_s * o);
+}
+
+#define CALLISTO_PROXIMA_INTEGRATION 1
+
+#if CALLISTO_PROXIMA_INTEGRATION
+	
+	FDirectLighting DefaultLitBxDF(FGBufferData GBuffer, half3 N, half3 V, FAreaLight AreaLight, FShadowTerms Shadow)
 	{
-#if SUPPORTS_ANISOTROPIC_MATERIALS
-		bool bHasAnisotropy = HasAnisotropy(GBuffer.SelectiveOutputMask);
-#else
-		bool bHasAnisotropy = false;
-#endif
-
-		float NoV, VoH, NoH;
-		BRANCH
-		if (bHasAnisotropy)
-		{
-			half3 X = GBuffer.WorldTangent;
-			half3 Y = normalize(cross(N, X));
-			Init(Context, N, X, Y, V, AreaLight.SpecularL);
-
-			NoV = Context.NoV;
-			VoH = Context.VoH;
-			NoH = Context.NoH;
-		}
-		else
-		{
-#if SHADING_PATH_MOBILE
-			InitMobile(Context, N, V, AreaLight.SpecularL, AreaLight.NoL);
-#else
-			Init(Context, N, V, AreaLight.SpecularL);
-#endif
-
-			NoV = Context.NoV;
-			VoH = Context.VoH;
-			NoH = Context.NoH;
-
-			SphereMaxNoH(Context, AreaLight.SphereSinAlpha, true);
-		}
-
-		Context.NoV = saturate(abs( Context.NoV ) + 1e-5);
-
-#if MATERIAL_ROUGHDIFFUSE
-		// Diffuse model with roughness == specular roughness. This is not necessarily a good model of reality because it assumes microfacets with lambertian response.
-		// The limit behavior of SSS as the mean free path gets small behaves differently, but this is a start.
-		// Also we cannot use the morphed context maximising NoH as this is causing visual artefact when interpolating rough/smooth diffuse response. (SUBSTRATE_TODO: Check this again with latest rough diffuse model)
-		Lighting.Diffuse = Diffuse_GGX_Rough(GBuffer.DiffuseColor, GBuffer.Roughness, NoV, AreaLight.NoL, VoH, NoH, GetAreaLightDiffuseMicroReflWeight(AreaLight));
-#else
-		Lighting.Diffuse = Diffuse_Lambert(GBuffer.DiffuseColor);
-#endif
-		Lighting.Diffuse *= AreaLight.FalloffColor * (AreaLight.Falloff * AreaLight.NoL);
+		BxDFContext Context;
+		FDirectLighting Lighting;
+		Lighting.Diffuse = 0;
+		Lighting.Specular = 0;
+		Lighting.Transmission = 0;
 
 		BRANCH
-		if (bHasAnisotropy)
+
+		if (AreaLight.NoL > 0.0f)
 		{
-			Lighting.Specular = AreaLight.FalloffColor * (AreaLight.Falloff * AreaLight.NoL) * SpecularGGX(GBuffer.Roughness, GBuffer.Anisotropy, GBuffer.SpecularColor, Context, AreaLight);
-		}
-		else
-		{
-			if( IsRectLight(AreaLight) )
+	#if SUPPORTS_ANISOTROPIC_MATERIALS
+			bool bHasAnisotropy = HasAnisotropy(GBuffer.SelectiveOutputMask);
+	#else
+			bool bHasAnisotropy = false;
+	#endif
+
+			float NoV, VoH, NoH;
+			BRANCH
+
+			if (bHasAnisotropy)
 			{
-				Lighting.Specular = RectGGXApproxLTC(GBuffer.Roughness, GBuffer.SpecularColor, N, V, AreaLight.Rect, AreaLight.Texture);
+				half3 X = GBuffer.WorldTangent;
+				half3 Y = normalize(cross(N, X));
+				Init(Context, N, X, Y, V, AreaLight.SpecularL);
+
+				NoV = Context.NoV;
+				VoH = Context.VoH;
+				NoH = Context.NoH;
 			}
 			else
 			{
-				Lighting.Specular = AreaLight.FalloffColor * (AreaLight.Falloff * AreaLight.NoL) * SpecularGGX(GBuffer.Roughness, GBuffer.SpecularColor, Context, AreaLight);
+	#if SHADING_PATH_MOBILE
+				InitMobile(Context, N, V, AreaLight.SpecularL, AreaLight.NoL);
+	#else
+				Init(Context, N, V, AreaLight.SpecularL);
+	#endif
+
+				NoV = Context.NoV;
+				VoH = Context.VoH;
+				NoH = Context.NoH;
+
+				SphereMaxNoH(Context, AreaLight.SphereSinAlpha, true);
 			}
+
+			Context.NoV = saturate(abs(Context.NoV) + 1e-5);
+
+			// ====================================================================
+			// CALLISTO / PROXIMA INJECTION START
+			// ====================================================================
+			// Grab the Light Vector (AreaLight.SpecularL is the safest proxy here)
+			half3 L = AreaLight.SpecularL;
+			float VoL = dot(V, L);
+			float CosThetaK = max(-VoL, 0.0);
+			float Alpha = GBuffer.Roughness * GBuffer.Roughness;
+			float ClampedNoL = max(AreaLight.NoL, 1e-4);
+
+			// Calculate Modifiers
+			float ProximaTerm = Alpha * (-0.55 + (0.19 / ClampedNoL)) * (1.0 - sqrt(CosThetaK)) + 1.0;
+			float3 Callisto_C1 = Calc_Callisto_C1(VoH, NoH);
+			float Callisto_C2 = Calc_Callisto_C2(VoH, NoH, ClampedNoL);
+			// ====================================================================
+
+	#if MATERIAL_ROUGHDIFFUSE
+			// SUBSTRATE_TODO logic maintained
+			Lighting.Diffuse = Diffuse_GGX_Rough(GBuffer.DiffuseColor, GBuffer.Roughness, NoV, AreaLight.NoL, VoH, NoH, GetAreaLightDiffuseMicroReflWeight(AreaLight));
+	#else
+			// REPLACED STANDARD LAMBERT WITH PROXIMA + CALLISTO C1
+			Lighting.Diffuse = Diffuse_Lambert(GBuffer.DiffuseColor) * ProximaTerm * Callisto_C1;
+	#endif
+			Lighting.Diffuse *= AreaLight.FalloffColor * (AreaLight.Falloff * AreaLight.NoL);
+
+			BRANCH
+			if (bHasAnisotropy)
+			{
+				// Note: If you use Anisotropy heavily, you will need to make an Anisotropic version 
+				// of the Callisto_SpecularGGX function. For now, we fallback to default if anisotropic.
+				Lighting.Specular = AreaLight.FalloffColor * (AreaLight.Falloff * AreaLight.NoL) * SpecularGGX(GBuffer.Roughness, GBuffer.Anisotropy, GBuffer.SpecularColor, Context, AreaLight);
+			}
+			else
+			{
+				if( IsRectLight(AreaLight) )
+				{
+					// Rect lights use LTC approximations, which is too complex to inject Callisto into easily.
+					Lighting.Specular = RectGGXApproxLTC(GBuffer.Roughness, GBuffer.SpecularColor, N, V, AreaLight.Rect, AreaLight.Texture);
+				}
+				else
+				{
+					// ====================================================================
+					// CALLISTO SPECULAR INJECTION
+					// Replaced 'SpecularGGX' with 'Callisto_SpecularGGX'
+					// ====================================================================
+					Lighting.Specular = AreaLight.FalloffColor * (AreaLight.Falloff * AreaLight.NoL) * Callisto_SpecularGGX(GBuffer.Roughness, GBuffer.SpecularColor, Context, AreaLight.NoL, AreaLight);
+				}
+			}
+
+			FBxDFEnergyTerms EnergyTerms = ComputeGGXSpecEnergyTerms(GBuffer.Roughness, Context.NoV, GBuffer.SpecularColor);
+
+			// Add energy presevation
+			Lighting.Diffuse *= ComputeEnergyPreservation(EnergyTerms);
+
+			// Add specular microfacet multiple scattering term
+			Lighting.Specular *= ComputeEnergyConservation(EnergyTerms);
+
+			// ====================================================================
+			// APPLY CALLISTO C2 (SMOOTH TERMINATOR) TO FINAL OUTPUT
+			// ====================================================================
+			Lighting.Diffuse *= Callisto_C2;
+			Lighting.Specular *= Callisto_C2;
+
+			Lighting.Transmission = 0;
 		}
 
-		FBxDFEnergyTerms EnergyTerms = ComputeGGXSpecEnergyTerms(GBuffer.Roughness, Context.NoV, GBuffer.SpecularColor);
-
-		// Add energy presevation (i.e. attenuation of the specular layer onto the diffuse component
-		Lighting.Diffuse *= ComputeEnergyPreservation(EnergyTerms);
-
-		// Add specular microfacet multiple scattering term (energy-conservation)
-		Lighting.Specular *= ComputeEnergyConservation(EnergyTerms);
-
-		Lighting.Transmission = 0;
+		return Lighting;
 	}
 
-	return Lighting;
-}
+#else
+	//UE_DEPRECATED5.7 -Deprecated bySubstrate
+	FDirectLighting DefaultLitBxDF (FGBufferData GBuffer, half3 N, half3 V, FAreaLight AreaLight,FShadowTerms Shadow)
+	{
+		BxDFContext Context;
+		FDirectLighting Lighting;
+		Lighting.Diffuse = 0;
+		Lighting.Specular = 0;
+		Lighting.Transmission = 0;
+
+		BRANCH
+		if (AreaLight.NoL > 0.0f)
+		{
+	#if SUPPORTS_ANISOTROPIC_MATERIALS
+			bool bHasAnisotropy = HasAnisotropy(GBuffer.SelectiveOutputMask);
+	#else
+			bool bHasAnisotropy = false;
+	#endif
+
+	float NoV, VoH, NoH;
+			BRANCH
+			if (bHasAnisotropy)
+			{
+				half3 X = GBuffer.WorldTangent;
+				half3 Y = normalize(cross(N, X));
+				Init(Context, N, X, Y, V, AreaLight.SpecularL);
+
+				NoV = Context.NoV;
+				VoH = Context.VoH;
+				NoH = Context.NoH;
+			}
+			else
+			{
+	#if SHADING_PATH_MOBILE
+				InitMobile(Context, N, V, AreaLight.SpecularL, AreaLight.NoL);
+	#else
+				Init(Context, N, V, AreaLight.SpecularL);
+	#endif
+
+				NoV = Context.NoV;
+				VoH = Context.VoH;
+				NoH = Context.NoH;
+				SphereMaxNoH(Context, AreaLight.SphereSinAlpha, true);
+			}
+
+			Context.NoV = saturate(abs( Context.NoV ) + 1e-5);
+
+	#if MATERIAL_ROUGHDIFFUSE
+			// Diffuse model with roughness == specular roughness. This is not necessarily a good model of reality because it assumes microfacets with lambertian response.
+			// The limit behavior of SSS as the mean free path gets small behaves differently, but this is a start.
+			// Also we cannot use the morphed context maximising NoH as this is causing visual artefact when interpolating rough/smooth diffuse response. (SUBSTRATE_TODO: Check this again with latest rough diffuse model)
+			Lighting.Diffuse = Diffuse_GGX_Rough(GBuffer.DiffuseColor, GBuffer.Roughness, NoV, AreaLight.NoL, VoH, NoH, GetAreaLightDiffuseMicroReflWeight(AreaLight));
+	#else
+			Lighting.Diffuse = Diffuse_Lambert(GBuffer.DiffuseColor);
+	#endif
+			Lighting.Diffuse *= AreaLight.FalloffColor * (AreaLight.Falloff * AreaLight.NoL);
+
+			BRANCH
+			if (bHasAnisotropy)
+			{
+				Lighting.Specular = AreaLight.FalloffColor * (AreaLight.Falloff * AreaLight.NoL) * SpecularGGX(GBuffer.Roughness, GBuffer.Anisotropy, GBuffer.SpecularColor, Context, AreaLight);
+			}
+			else
+			{
+				if( IsRectLight(AreaLight) )
+				{
+					Lighting.Specular = RectGGXApproxLTC(GBuffer.Roughness, GBuffer.SpecularColor, N, V, AreaLight.Rect, AreaLight.Texture);
+				}
+				else
+				{
+					Lighting.Specular = AreaLight.FalloffColor * (AreaLight.Falloff * AreaLight.NoL) * SpecularGGX(GBuffer.Roughness, GBuffer.SpecularColor, Context, AreaLight);
+				}
+			}
+
+			FBxDFEnergyTerms EnergyTerms = ComputeGGXSpecEnergyTerms(GBuffer.Roughness, Context.NoV, GBuffer.SpecularColor);
+
+			// Add energy presevation (i.e. attenuation of the specular layer onto the diffuse component
+			Lighting.Diffuse *= ComputeEnergyPreservation(EnergyTerms);
+
+			// Add specular microfacet multiple scattering term (energy-conservation)
+			Lighting.Specular *= ComputeEnergyConservation(EnergyTerms);
+
+			Lighting.Transmission = 0;
+		}
+
+		return Lighting;
+	}
+#endif
 
 // UE_DEPRECATED 5.7 - Deprecated by Substrate
 // Simple default lit model used by Lumen
